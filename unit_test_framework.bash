@@ -51,21 +51,40 @@ assert_contains(){
 }
 
 
-# TODO bake.__cmd_children 命令可以改造为既可以输出全称也可以输出短名，还可以设置depth展示层级
-# 查找出所有"tests."开头的函数并执行
-# 这种测试有点麻烦，不如bake.test
+# 查找出所有"test_"开头的函数并执行
+# 单个用例失败只计数不中断, 最后汇总返回非零 (用 if 接住, 否则 set -e 会直接杀掉整个测试进程)
 function run_tests(){
+      local failed=0 total=0
       while IFS=$'\n' read -r functionName ; do
         [[ "$functionName" != test_* ]] && continue ;
+        total=$((total+1))
         # run test
         printf "test: %s %-50s" "${TEST_PATH}" "$functionName()"
         # TIMEFORMAT: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html
         # %R==real %U==user %S==sys %P==(user+sys)/real
         TIMEFORMAT="real %R user %U sys %S percent %P"
+        # P0 修: 不能用 if ( time ... ) 包测试 —— condition context 会关掉子 shell
+        # 里的 set -e, assert 失败后只要后面还有成功的 assert, 用例仍会 PASS。
+        # 改法: 外层 set +e, 子 shell 里显式 set -e, 状态码自己取。
+        local status _e_was_on=0
+        case $- in *e*) _e_was_on=1;; esac
+        set +e
         (
           # 隔离test在子shell里，防止环境互相影响
+          set -e
           time "$functionName" ;
-        )# 2>&1
+        )
+        status=$?
+        if (( _e_was_on )); then set -e; fi
+        if (( status == 0 )); then
+          echo "PASS: $functionName"
+        else
+          echo "FAIL: $functionName (rc=$status)"
+          failed=$((failed+1))
+        fi # 2>&1
   #    done <<< "$(compgen -A function)" # 还是declare -F 再过滤保险
-      done <<<"$(declare -F | grep "declare -f" | awk {'print $3'} )"
+      done < <(compgen -A function)
+      echo "----------------------------------------"
+      echo "tests: total=$total failed=$failed"
+      return "$failed"
 }

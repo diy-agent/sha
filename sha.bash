@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
-# sha.bash对bash环境目前影响是：
-#   - 捕获打印错误(trap "_sha_on_error" ERR)
-#   - 设置了nullglob行为，防止错误的数组值(shopt -s nullglob)
+# sha.bash 对 bash 环境的影响 (默认全部关闭, 按需开启):
+#   - SHA_DEBUG=1 才挂 trap "_sha_on_error" ERR (打印调用栈)
+# 最低版本: Bash 4.4+ (依赖关联数组、nameref、mapfile)
 
 
 # sha.bash消费者请选用以下关键参数，sha.bash默认不开启这些参数，尽量不影响bash默认环境
@@ -16,65 +16,29 @@
                 #   2.we need like this: ${arr[@]+"${arr[@]}"}
                 #   3.影响使用此lib的脚本
 
-# nullglob选项默认off时：
-# -------------------------.bash
-# bash-5.2$ a=(./no_exists_dir/*/sha)
-# bash-5.2$ declare -p a
-# declare -a a=([0]="./no_exists_dir/*/sha")
-# -------------------------
-# 没有匹配到任何文件时，包含字符串字面量，这不是我们要的
-#
-# 而打开nullglob后：
-# -------------------------.bash
-# shopt -s nullglob
-# bash-5.2$ a=(./no_exists_dir/*/sha)
-# bash-5.2$ declare -p a
-# declare -a a=()
-# -------------------------s
-# 空数组!这是我们想要的
-shopt -s nullglob
 
 
 
 
 
 
-_sha_real_path() {  [[ $1 = /* ]] && echo "$1" || echo "$PWD/${1#./}" ; }
-
-# 所有找到的子命令列表，不清理，用于每次注册子命令时判断是否为新命令，key是函数名，value是函数内容
-declare -A _sha_all_registerd_cmds
-# 当前命令子命令列表,每次进入新的命令层级，会清空置换为当前命令的children，key是函数名，value是函数内容
-declare -A _sha_current_cmd_children
-# 当前命令链, 比如执行docker container ls时，解析到最后一个ls时的命令链是：_sha_cmd_chain=(docker container ls)
-declare _sha_cmd_chain=()
-declare _sha_cmd_exclude=("_*" "fn_*" "sha") # 示例前缀数组
-
-# 系统命令列表, 用于判断我们的命令名是否和系统命令冲突
-declare -A _sha_sys_commands
+# 自注册约定 (函数名即命令, 无需执行、无需声明):
+#   build.web() / build__web()  →  sha build web      (. 与 __ 都是层级分隔符, 可混用)
+#   run_tests()                 →  sha run_tests      (单个 _ 永不拆分, 保护 snake_case)
+#   _foo / fn_x / sha...        →  私有, 不注册 (见 _sha_cmd_exclude)
+# 规则:
+#   段不能为空 (a..b / .a / a__ 注册时报错)
+#   同一路径撞车 (a.b 与 a__b) → 注册报错, 逼你二选一, 绝不静默覆盖
+#   附带好处: 带 . 的函数名永远撞不上系统命令 (命令名里不能有 .)
+# 命令表: key=空格分隔路径 ("build web"), value=函数名 ("build.web")
+declare -A _SHA_FUNC=()
+# 纯分组表: 有子命令的路径 (即使它自己也有同名函数, 比如 build() + build.web())
+declare -A _SHA_PARENT=()
+declare _sha_cmd_exclude=("_*" "fn_*" "sha" "sha__*" "sha_*" "sha.*") # 私有前缀, 不注册为命令
 
 ##################################################################################################
-### 业务无关的common函数，比如数组、日志等
+### sha 内部工具函数
 ##################################################################################################
-
-# replace $HOME with "~"
-# Usage: _sha_pwd <path>
-# Examples:  
-#  _sha_pwd "/home/chen/git/note/"
-#         ===> "~/git/note/"
-_sha_pwd() {
-  local _path="$1"
-  printf "%s" "${_path/#$HOME/\~}" ; 
-}
-
-# Usage: _sha_log <log_level> <msg...>
-# Examples: 
-#   _sha_log ERROR "错误消息"
-#
-# log_level: DEBUG|INFO|ERROR|FATAL
-_sha_log(){
-  local level="$1"
-  echo -e "$level $(date "+%F %T") $(_sha_pwd "$PWD")\$ ${func_name[1]}() : $*" >&2
-}
 
 _sha_on_error() {
   local last_command="$BASH_COMMAND" # Bash 特有变量，显示出错的命令
@@ -85,14 +49,15 @@ _sha_on_error() {
     stackInfo=$(caller $i 2>&1 && true) && true
     if [[ $? != 0 ]]; then return 0; fi
 
-    # 一行调用栈 '97 bake.build ./note/bake'
-    #    解析后 =>  行号no=97 , 报错的函数func=bake.build , file=./note/bake
+    # 一行调用栈 '97 my_cmd ./note/sha'
+    #    解析后 =>  行号no=97 , 报错的函数func=my_cmd , file=./note/sha
     local no func file
     IFS=' ' read -r no func file <<<"$stackInfo"
 
     # 打印出可读性强的信息:
-    #    => ./note/bake:38 -> bake.build
-    printf "%s\n" "$(_sha_real_path $file):$no -> $func" >&2
+    #    => ./note/sha:38 -> my_cmd
+    [[ $file = /* ]] || file="$PWD/${file#./}"
+    printf "%s\n" "$file:$no -> $func" >&2
 
     i=$((i + 1))
   done
@@ -105,8 +70,8 @@ _sha_clear_associative_array() {
 
     # 检查是否提供了恰好一个参数 (关联数组的名称)
     if [ "$#" -ne 1 ]; then
-        echo "用法: ${func_name[0]} <关联数组名称>" >&2 # ${func_name[0]} 获取当前函数名
-        echo "示例: ${func_name[0]} my_data_array" >&2
+        echo "用法: _sha_clear_associative_array <关联数组名称>" >&2 # _sha_clear_associative_array 获取当前函数名
+        echo "示例: _sha_clear_associative_array my_data_array" >&2
         return 1
     fi
 
@@ -116,411 +81,157 @@ _sha_clear_associative_array() {
     # 这使得 'arr_ref' 成为一个指向由 $array_name 指定的实际关联数组的别名
     # 对 arr_ref 的任何操作都会直接作用于原始关联数组
     # requires Bash 4.3+
-    declare -n arr_ref="$array_name"
-
-    # 检查由 $array_name 指定的变量是否存在且是否确实是一个关联数组
-    # declare -p 会打印变量的属性，grep -q 检查输出是否包含 "declare -A"
-    # 2>/dev/null 忽略当变量不存在时 declare -p 可能输出的错误信息
-    if ! declare -p "$array_name" 2>/dev/null | grep -q "declare -A"; then
+    # 注意: 刻意不用 declare -p | grep 做类型校验, 管道每次 fork 子进程,
+    # 在 Windows Git Bash 下极慢; 调用方只传已知关联数组即可。
+    declare -n arr_ref="$array_name" 2>/dev/null || {
          echo "错误: 变量 '$array_name' 不存在或不是一个已声明的关联数组。" >&2
          return 1
-    fi
+    }
 
     # 获取数组的所有键的列表，并循环遍历
     # "${!arr_ref[@]}" 通过名称引用获取原始关联数组的所有键
     for key in "${!arr_ref[@]}"; do
         # 使用 unset 命令删除当前键对应的元素
         # "arr_ref["$key"]" 通过名称引用访问原始关联数组的元素
-        unset 'arr_ref["$key"]'
+        unset "arr_ref[$key]"
     done
 }
 
 
 
 
-# 用途：判断数组 array_name 是否包含精确字符串 search_string
-# Useage：_sha_array_regex_match <array_name> <search_regex>
-# 参数：
-#   $1: 数组的名称
-#   $2: 要搜索的字符串正则
-# 返回值：
-#   0 (成功): 如果找到精确匹配的元素
-#   1 (失败): 如果没有找到匹配的元素
-# 示例：
-#  a=("apple" "banana" "cherry")
-# _sha_array_regex_match a "banana" && echo "matched" || echo "not matched"
-# _sha_array_regex_match a "ch.*y" && echo "matched" || echo "not matched"
-_sha_array_regex_match() {
-  local regex="$2"
-  # 使用 'declare -n' 创建一个名称引用 (nameref)
-  # 这使得 'arr_ref' 成为一个指向由 $array_name 指定的实际关联数组的别名
-  # 对 arr_ref 的任何操作都会直接作用于原始关联数组
-  # requires Bash 4.3+
-  declare -n array_ref="$1"
-
-  local element
-  for element in "${array_ref[@]}"; do
-    if [[ "${element}" =~ $regex ]]; then
-      return 0 # 找到精确匹配
-    fi
-  done
-  return 1 # 没有找到匹配
-}
-
-# _sha_array_find_first_index 
-# 注意：此函数的功能是查找索引，而不是简单判断包含元素，但确实可以用于contains包含判断
-# 
-# Usage: _sha_array_find_first_index <array_name> <search_string>
-# 用途：查找数组 array_name 中精确匹配字符串 str 的元素的索引
-# 参数：
-#   $1: 数组的名称 (不需要加 $)
-#   $2: 要搜索的精确字符串
-# 输出：
-#   如果找到匹配的元素，则输出该元素的索引 (第一个匹配项的索引)
-# 返回值：
-#   0 (成功): 如果找到匹配的元素 (并输出了索引)
-#   1 (失败): 如果没有找到匹配的元素
-# 示例：
-#   my_array=("apple" "banana" "cherry")
-#   # 调用函数并捕获输出和返回值
-#   index=$(_sha_array_find_first_index my_array "banana")
-#   result=$?
-#   if [[ "$result" -eq 0 ]]; then
-#     echo "找到 'banana' 在索引: $index"
-#   else
-#     echo "未找到 'banana', 函数返回: $result"
-#   fi
-_sha_array_find_first_index() {
-  local str="$2"
-  # 使用 'declare -n' 创建一个名称引用 (nameref)
-  # 这使得 'array_ref' 成为一个指向由 $array_name 指定的实际数组的别名
-  # 对 array_ref 的任何操作都会直接作用于原始数组
-  # requires Bash 4.3+
-  declare -n array_ref="$1"
-
-  local index # 用于循环的局部变量，表示数组索引
-
-  # 遍历数组的所有索引
-  # ${!array_ref[@]} 扩展为数组的所有索引
-  for index in "${!array_ref[@]}"; do
-    # 访问当前索引对应的元素，并与搜索字符串进行精确比较
-    if [[ "${array_ref[index]}" == "$str" ]]; then
-      echo "$index" # 找到匹配，输出索引
-      return 0      # 返回成功
-    fi
-  done
-
-  # 遍历完成，没有找到匹配
-  # 注意：Bash 返回值通常是 0-255，返回 -1 是非标准的
-  return 1
-}
 
 
-# 判断集合包含关系
-# Usage: _sha_array_contains <array_name> <search_string>
-# 用途：判断数组 array_name 是否包含精确字符串 search_string
-# 函数：_sha_array_contains
-# 用途：判断数组 array_name 是否包含精确字符串 search_string
-# 参数：
-#   $1: 数组的名称 (不需要加 $)
-#   $2: 要搜索的精确字符串
-# 输出：
-#   无输出
-# 返回值：
-#   0 (成功): 如果找到精确匹配的元素
-#   1 (失败): 如果没有找到匹配的元素
-# 示例：
-#   my_array=("apple" "banana" "cherry")
-#   if _sha_array_contains my_array "banana"; then
-#     echo "数组包含 'banana'"
-#   fi
-#   if ! _sha_array_contains my_array "date"; then
-#     echo "数组不包含 'date'"
-#   fi
-_sha_array_contains() {
-  local search_string="$2"
-  # 使用 'declare -n' 创建一个名称引用 (nameref)
-  # 这使得 'array_ref' 成为一个指向由 $array_name 指定的实际数组的别名
-  # 对 array_ref 的任何操作都会直接作用于原始数组
-  # requires Bash 4.3+
-  declare -n array_ref="$1"
-
-  local element # 用于循环的局部变量
-
-  # 遍历数组的所有元素
-  for element in "${array_ref[@]}"; do
-    # 进行精确字符串比较
-    if [[ "${element}" == "$search_string" ]]; then
-      return 0 # 找到精确匹配
-    fi
-  done
-
-  return 1 # 没有找到匹配
-}
-# 函数：_sha_array_difference
-# 用途：输出数组 array1_name 中不包含在数组 array2_name 中的元素
-# 参数：
-#   $1: 第一个数组的名称 (不需要加 $)
-#   $2: 第二个数组的名称 (不需要加 $)
-# 输出：
-#   将差集元素逐行输出到标准输出
-# 返回值：
-#   0 (成功): 函数执行完成
-# 示例：
-#   array1=("apple" "banana" "cherry" "date")
-#   array2=("banana" "date" "fig")
-#   echo "Array 1: ${array1[@]}"
-#   echo "Array 2: ${array2[@]}"
-#   echo "Difference (Array 1 - Array 2):"
-#   _sha_array_difference array1 array2
-#   # 预期输出:
-#   # apple
-#   # cherry
-_sha_array_difference() {
-  # 使用 declare -n 创建 nameref 变量
-  # arr1 将引用传入的第一个数组 (名称为 $1 的数组)
-  # arr2 将引用传入的第二个数组 (名称为 $2 的数组)
-  declare -n arr1="$1"
-  # shellcheck disable=SC2034
-  declare -n arr2="$2"
-
-  local element # 用于循环第一个数组的局部变量
-
-  # 遍历第一个数组的所有元素 (单层循环)
-  for element in "${arr1[@]}"; do
-    # 如果 _sha_array_contains 返回非零状态 (即未找到)，则输出当前元素
-    # 注意：即使 _sha_array_contains 返回 -1，其退出状态在 0-255 范围内是 255 (非零)
-    if ! _sha_array_find_first_index arr2 "$element" > /dev/null; then
-      echo "$element"
-    fi
-  done
-  return 0
-}
 
 ##################################################################################################
-### 上面代码是业务无关的common函数，比如数组等
 ### 下面是sha命令的实现
 ##################################################################################################
 
 
 
-# 函数：获取当前子命令集合，并使用指定的分隔符连接输出。
-# Usage: _sha_cmd_get_children [delimiter:\n]
-# delimiter (可选): 用于连接命令字符串的分隔符, 如果未提供，默认使用换行符。
-# 输出: 连接后的命令字符串集合到标准输出。
-_sha_cmd_get_children() {
-    local delimiter=${1:-'\n'} # 声明局部变量用于存储分隔符
-
-    # --- 使用分隔符连接并输出 ---
-    # 使用子 Shell 和 IFS 来临时改变字段分隔符
-    # 子Shell不会污染当前 Shell 环境 IFS 的方法
-    (
-        # 设置 IFS 为确定的分隔符
-        IFS="$delimiter"
-        # 使用 "${_sha_current_cmd_children[*]}" 扩展数组的所有元素，并用 IFS 的第一个字符连接它们
-        echo "${_sha_current_cmd_children[*]}"
-    ) 
-}
-
-# Usage: _sha_register_children_cmds <cmd_level>
-# ensure all cmd register
-# root cmd_level is "/"
-_sha_register_children_cmds() {
-  local next_cmd="$1"
-
-  _sha_cmd_chain+=("$next_cmd")
-
-  # 每次清空，避免重复注册，目前的简化模型，只注册当前层级命令，不注册子命令
-  declare -A new_children
-  local func_name func_content
-  while IFS=$'\n' read -r func_name; do
-
-    # check func_name
-    case "$func_name" in
-        */*)  _sha_log ERROR "function name $func_name() can not contains '/' " >&2
-              return 1 ;;
-        # 添加其他想处理的函数名
-    esac
-
-    func_content=$(declare -f "$func_name")
-
-    # 暂时关闭系统命令检测，等回头做成一个options, 严格模式
-    # if [[ -v _sha_sys_commands["$func_name"] ]]; then
-    #   echo  "ERROR: function '$func_name' 和os系统命令或alias重名, 请检查这个函数:"
-    #   echo "$func_content"
-    #   exit 1;
-    # fi
-    
-    # 新增的cmd才是下一级的cmd
-    # 父节点的子命令中可能和当前节点子命令同名
-    # 判断依据为：只要当前节点识别出的函数与老的不同即认为是当前节点的子命令：
-    # 1. 父节点没有注册过的
-    # 2. 父节点注册过同名的，但内容不一样的
-    if [[ "${_sha_all_registerd_cmds["$func_name"]}" == "$func_content"  ]]; then
-      continue;
-    fi
-    
-    # 排除掉某些前缀
-    local exclude
-    local is_excluded=false
-    for exclude in "${_sha_cmd_exclude[@]}" ;do
-      # 只要匹配一个非cmd前缀，就不注册cmd
+# 全量静态注册: 扫一遍函数名, 按 . 与 __ 切出命令树, 全程只需一次 compgen, 零逐函数 fork。
+# 同一进程调多次 sha 行为完全一致 (表每次重建), 不存在旧 diff 模型的状态残留问题。
+# 退出码: 1 = 非法函数名/路径撞车/未知命令, 3 = 纯分组缺子命令
+_sha_register_all() {
+  # Bash 4.4 安全写法: 不用 arr=() 清空关联数组 (4.4 下属性保留行为存疑),
+  # 走内建 unset 循环, 零 fork, 成本与 O(N) 重建相当。
+  _sha_clear_associative_array _SHA_FUNC || return $?
+  _sha_clear_associative_array _SHA_PARENT || return $?
+  local fn p rest exclude skipped
+  while IFS=$'\n' read -r fn; do
+    skipped=false
+    for exclude in "${_sha_cmd_exclude[@]}"; do
       # shellcheck disable=SC2053
-      # glob匹配
-      if [[ "$func_name" = $exclude ]]; then
-        is_excluded=true
-        break;
-      fi
+      if [[ "$fn" == $exclude ]]; then skipped=true; break; fi
     done
+    $skipped && continue
 
-    if $is_excluded ; then
-       continue 
+    # NOTE: 纯参数展开做映射, 不用 path=$(...) 捕获 (每次捕获=一次 fork, N 个函数=N 次 fork)。
+    # 先 __ 再 . : __ 优先级高, a__b 与 a.b 都映射到 "a b" (撞车则报错, 见下)。
+    p=${fn//__/ }
+    p=${p//./ }
+    if [[ -z "$p" || "$p" == ' '* || "$p" == *' ' || "$p" == *'  '* ]]; then
+      echo "ERROR: 非法命令函数名 [$fn], 段不能为空 (如 .a / a..b / a__)" >&2
+      return 1
     fi
-
-    new_children["$func_name"]="$func_content"
-
-  # 获取所有函数名输入到while循环里
-  # < <(...) 将管道 compgen -A function 的输出作为 while read 的标准输入
-  # compgen -A function比declare -F都是bash的内置函数，但declare -F在各版本间输出有变化所以不用
+    if [[ -n "${_SHA_FUNC[$p]+x}" && "${_SHA_FUNC[$p]}" != "$fn" ]]; then
+      echo "ERROR: 命令 [$p] 撞车: [${_SHA_FUNC[$p]}] vs [$fn], . 与 __ 别混用, 二选一" >&2
+      return 1
+    fi
+    _SHA_FUNC[$p]="$fn"
+    rest=$p
+    while [[ "$rest" == *' '* ]]; do rest=${rest% *}; _SHA_PARENT[$rest]=1; done
   done < <(compgen -A function)
-
-  # 填充为下一级命令列表
-  # 设置下一级的命令列表前先清空上一级列表
-  _sha_clear_associative_array _sha_current_cmd_children
-  # "${!new_children[@]}" 会扩展为关联数组的所有键的列表
-  for key in "${!new_children[@]}"; do
-      _sha_all_registerd_cmds["$key"]="${new_children["$key"]}"
-      _sha_current_cmd_children["$key"]="${new_children["$key"]}"
-  done  
-
 }
 
-_sha_help() {
+_sha_help() { # $1=路径 ("" 为根)
+  local path=$1 prefix key seg desc
+  if [[ -z "$path" ]]; then prefix=""; else prefix="$path "; fi
   echo
   echo "${BASH_SOURCE[-1]} help:"
+  [[ -n "$path" ]] && echo "command: $path"
   echo
-  echo "
-Available Commands:"
-
-  for key in "${!_sha_current_cmd_children[@]}"; do
-      echo "  $key"
-  done  
-  echo
-}
-
-# cmd  (public api)
-# 注册一个命令的帮助信息
-# Examples:
-#   cmd "sha [options] " --desc "build project"
-# 尤其是可以配置root命令以定制根命令的帮助信息，比如:
-#   cmd --cmd root \
-#             --desc "flutter-note cli."
-# 这样就可以用'./your_script -h' 查看根帮助了
-# cmd() {
-#   local __cmd="$1" __desc="$2"
-
-#   if [[ "$__cmd" == "" ]]; then
-#     echo "error, please: @cmd <cmd> [description] " >&2
-#     return 1
-#   fi
-# }
-
-
-_sha_is_leaf_cmd() {
-  if [[ "${#_sha_current_cmd_children[@]}" == "0" ]]; then
-    return 0;
-  fi
-  return 1;
-}
-
-
-
-
-_sha() {
-  local cmd="$1"
-  # echo "_sha(): args:[$*] , current_cmds:[${_sha_all_registerd_cmds[*]}]"
-  shift
-
-  # 非法命令
-  if [[  "${_sha_current_cmd_children[$cmd]}" == "" ]]; then
-    echo  "ERROR: unknown command $cmd, 请使用 './sha --help' 查看可用的命令。 "
-    exit 1;
-  fi
-  
-  # 执行当前命令后，再注册当前命令的子命令
-  "$cmd" "$@"
-  _sha_register_children_cmds "$cmd"
-
-  # 根命令本身就是leaf，返回即可
-  if _sha_is_leaf_cmd; then
-    return 0;
-  fi
-
-  # not leaf cmd, no args, help
-  if (( $#==0 )); then
-    _sha_help
-    echo "当前为父命令($cmd), 请使用子命令, 例如: ${BASH_SOURCE[-1]} <cmd> [args]"
-    exit 3;
-  fi
-
-  # 后面还有参数,递归处理
-  _sha "$@"
-}
-
-sha() {
-  _sha_register_children_cmds "/"
-
-  # 根命令本身就是leaf，返回即可
-  if _sha_is_leaf_cmd; then
-    return 0;
-  fi
-
-  # not leaf cmd, no args, help
-  if (( $#==0 )); then
-    _sha_help
-    echo "当前为根命令, 请使用子命令, 例如: ${BASH_SOURCE[-1]} <cmd> [args]"
-    exit 3;
-  fi
-  # not leaf cmd, has args, process args
-  _sha "$@"
-}
-
-
-# Usage: _sha_register_sys_commands
-# 用途：初始化系统命令列表 _sha_sys_commands
-_sha_register_sys_commands() {
-  # 所有命令列表, 用于判断我们的命令名是否和系统命令冲突
-  local -a sys_cmds
-  mapfile -t sys_cmds < <(compgen -c)
-
-  local -a ignore_functions
-  mapfile -t ignore_functions < <(compgen -A function)
-
-  local -A ignore_functions_map
-  local item
-  for item in "${ignore_functions[@]}"; do
-    ignore_functions_map["$item"]=1
+  echo "Available Commands:"
+  local -A seen=()
+  local k stripped
+  for k in "${!_SHA_FUNC[@]}" "${!_SHA_PARENT[@]}"; do
+    [[ "$k" == root ]] && continue
+    if [[ -z "$path" ]]; then
+      [[ "$k" == *' '* ]] && seg=${k%% *} || seg=$k
+    else
+      [[ "$k" == "$prefix"* ]] || continue
+      stripped=${k#$prefix}
+      [[ "$stripped" == *' '* ]] && seg=${stripped%% *} || seg=$stripped
+    fi
+    seen[$seg]=1
   done
+  for seg in "${!seen[@]}"; do
+    desc=""
+    if declare -p _SHA_DESC >/dev/null 2>&1; then desc=${_SHA_DESC[$prefix$seg]:-}; fi
+    if [[ -n "${_SHA_PARENT[$prefix$seg]+x}" ]]; then
+      printf '  %s/%s\n' "$seg" "${desc:+  $desc}"
+    else
+      printf '  %s%s\n' "$seg" "${desc:+  $desc}"
+    fi
+  done | sort
+  echo
+}
 
-
-  local array_length=${#sys_cmds[*]}
-
-  # 遍历 sys_cmds 数组，使用基于数字索引的循环
-  # 这种方式假设数组是稠密的 (索引是连续的，没有空洞)
-  for ((i=0; i<array_length; i++)); do
-    item=${sys_cmds[$i]}
-    # -v 检查键是否存在
-    if [[ ! -v ignore_functions_map["$item"] ]]; then
-      # 如果元素不存在于 ignore_functions_map 中，则将其作为键添加到 _sha_sys_commands 关联数组
-      # 关联数组的值不重要，这里简单设为 1
-      _sha_sys_commands[${item}]=1
+# 总入口 (public api)。用法见文件头自注册约定。
+# 分发规则 (贪心最长匹配, 只执行最深命中的函数, 父级不顺带执行):
+#   sha build web --target x → 命中 "build web", 余下参数全透给实现函数
+#   sha build (build 是纯分组)  → 打印该组 help, return 3
+#   sha build bad (build 是纯分组) → unknown command, return 1
+#   sha (无参数) → root() 存在则执行, 否则根 help, return 3
+#   退出码: 0 成功, 1 未知命令/注册失败, 3 缺子命令
+sha() {
+  _sha_register_all || return $?
+  local path="" cand
+  while (( $# > 0 )); do
+    case $1 in -h|--help)
+      if [[ -n $path ]] && declare -F _sha_opt_print_help >/dev/null 2>&1 \
+        && _sha_opt_has_help "$path" 2>/dev/null; then
+        _sha_opt_print_help "$path"; return 0
+      fi
+      _sha_help "$path"; return 0;;
+    esac
+    if [[ -z "$path" ]]; then cand=$1; else cand="$path $1"; fi
+    if [[ -n "${_SHA_PARENT[$cand]+x}" || -n "${_SHA_FUNC[$cand]+x}" ]]; then
+      path=$cand; shift
+    else
+      break
     fi
   done
+  if [[ -z "$path" ]]; then
+    if (( $# == 0 )); then
+      if [[ -n "${_SHA_FUNC[root]+x}" ]]; then ${_SHA_FUNC[root]}; return $?; fi
+      _sha_help ""; return 3
+    fi
+    echo "ERROR: unknown command [$1], 用 'sha --help' 查看可用命令" >&2
+    return 1
+  fi
+  if [[ -z "${_SHA_FUNC[$path]+x}" ]]; then
+    if (( $# == 0 )); then _sha_help "$path"; return 3; fi
+    echo "ERROR: unknown command [$path $1], 用 'sha $path --help' 查看" >&2
+    return 1
+  fi
+  # 用 return 而不用 exit: sha.bash 是被 source 的库, 不能替调用方决定进程生死。
+  local fn=${_SHA_FUNC[$path]}
+  # option 层预扫: 余下参数在 -- 之前出现 -h/--help 即打完整 help，不进函数
+  if declare -F _sha_opt_pre_scan >/dev/null 2>&1 && _sha_opt_pre_scan "$path" "$@"; then
+    return 0
+  fi
+  "$fn" "$@"
 }
+
+
 
 
 #######################################
 ## 入口
 #######################################
-trap "_sha_on_error" ERR
-_sha_register_sys_commands
+# trap ERR 会给每条命令加钩子, Windows 下有可感知的开销,
+# 默认关闭, 仅在 SHA_DEBUG=1 时开启出错堆栈。
+if [[ "${SHA_DEBUG:-0}" == "1" ]]; then
+  trap "_sha_on_error" ERR
+fi
