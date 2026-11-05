@@ -2,7 +2,16 @@
 
 # sha.bash 对 bash 环境的影响 (默认全部关闭, 按需开启):
 #   - SHA_DEBUG=1 才挂 trap "_sha_on_error" ERR (打印调用栈)
-# 最低版本: Bash 4.4+ (依赖关联数组、nameref、mapfile)
+# 最低版本: Bash 4.3+ 硬线 (nameref / declare -n / unset -n / 负数下标), 推荐 4.4+
+#   关联数组 declare -A、mapfile、${var^^} 都是 4.0 就有的, 不是 4.4 的门槛
+
+# 版本闸门: 硬依赖 nameref (declare -n) 与 unset -n → Bash 4.3+;
+# 关联数组 / mapfile / ${var^^} → 4.0+。低于 4.3 直接拒绝加载:
+# 否则会在用到 declare -n 的地方报 “invalid option” 之类怪错, 浪费时间排查。
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+  printf 'sha: 需要 Bash 4.3+ (用到 nameref / declare -n), 当前 %s\n' "$BASH_VERSION" >&2
+  return 1 2>/dev/null || exit 1
+fi
 
 
 # sha.bash消费者请选用以下关键参数，sha.bash默认不开启这些参数，尽量不影响bash默认环境
@@ -30,6 +39,9 @@
 #   段不能为空 (a..b / .a / a__ 注册时报错)
 #   同一路径撞车 (a.b 与 a__b) → 注册报错, 逼你二选一, 绝不静默覆盖
 #   附带好处: 带 . 的函数名永远撞不上系统命令 (命令名里不能有 .)
+# 帮助: -h 打本层, -hh 叠写展开全树 (同 ssh -v/-vv 的叠写计数),
+#       紧贴定义行上方的连续 `#:` 块即该命令的帮助 (首行=desc, "用法:"行=usage, 其余=detail),
+#       优先于 sha.desc; 普通 # 是实现备注, 不算帮助
 # 命令表: key=空格分隔路径 ("build web"), value=函数名 ("build.web")
 declare -A _SHA_FUNC=()
 # 纯分组表: 有子命令的路径 (即使它自己也有同名函数, 比如 build() + build.web())
@@ -104,6 +116,90 @@ _sha_clear_associative_array() {
 
 
 ##################################################################################################
+### 帮助文档: 从函数定义上方的紧邻注释块提取
+### 只认 `#:` 行 (普通 # 是实现备注, 不算帮助, 避免误吞):
+###   #: 一句话说明          ← 块中第一行 = desc (子命令列表 / help 顶部)
+###   #: 用法: sha build …    ← "用法:" / "usage:" 前缀行覆盖自动生成的 usage
+###   #: 其余行               ← 追加到 help 的 detail
+### 优先级: 函数注释 > sha.desc (显式注册只在没写注释时兜底)
+### 无缓存: 每次 help 现算 (一次 help ≈ 一次源文件读 + 一次 fork)
+##################################################################################################
+
+# 函数名 → 注释块解析结果 (key 用函数名, 与命令路径解耦: _SHA_FUNC 负责映射)
+declare -A _SHA_DOC_DESC=()
+declare -A _SHA_DOC_USAGE=()
+declare -A _SHA_DOC_DETAIL=()
+
+# 把一个函数的注释块文本拆成 desc / usage / detail
+_sha_doc_split() {
+  local fn=$1 body=$2 line cur use="" detail="" first=1 desc=""
+  while IFS= read -r line; do
+    line=${line%"${line##*[![:space:]]}"}   # 去尾空白
+    if (( first )); then desc=$line; first=0; continue; fi
+    case $line in
+      [Uu]sage*|用法*)
+        cur=${line#用法}; cur=${cur#[Uu]sage}
+        cur=${cur#:}; cur=${cur#：}
+        cur=${cur#"${cur%%[! ]*}"}   # 去前导空格
+        use=$cur
+        ;;
+      *) [[ -n $line ]] && detail+="${detail:+$'\n'}$line" ;;
+    esac
+  done <<<"$body"
+  _SHA_DOC_DESC[$fn]=$desc
+  [[ -n $use ]] && _SHA_DOC_USAGE[$fn]=$use
+  [[ -n $detail ]] && _SHA_DOC_DETAIL[$fn]=$detail
+  return 0
+}
+
+# 用法: _sha_doc_scan <fn>...
+# 从函数定义行往上取紧邻的连续 `#:` 块。位置来源: shopt extdebug 下 declare -F
+# 输出 "name line file" (默认只给名字, 所以必须借 extdebug; 用完恢复原状)。
+# 零逐函数 fork: 一次进程替换拿全部位置, 同一源文件只读一遍。
+_sha_doc_scan() {
+  (( $# )) || return 0
+  local fn file line rest cur body k pair
+  local -a loc=() L=()
+  local -A byfile=()
+  local was_ext=0
+  shopt -q extdebug && was_ext=1
+  shopt -s extdebug
+  # 子 shell 继承 shopt 与函数表, 这里只有一次 fork
+  mapfile -t loc < <(for fn in "$@"; do declare -F "$fn" 2>/dev/null; done)
+  (( was_ext )) || shopt -u extdebug
+  for rest in ${loc[@]+"${loc[@]}"}; do
+    read -r fn line file <<<"$rest"
+    [[ -n $fn && $line != *[!0-9]* ]] || continue
+    (( line > 0 )) || continue
+    byfile[$file]+="$fn:$line "
+  done
+  for file in "${!byfile[@]}"; do
+    mapfile -t L < "$file" 2>/dev/null || continue
+    for pair in ${byfile[$file]}; do
+      fn=${pair%:*}; line=${pair##*:}
+      body=""; k=$(( line - 1 ))
+      while (( k >= 1 )); do
+        cur=${L[k-1]}
+        cur=${cur#"${cur%%[![:space:]]*}"}   # 去前导空白
+        case $cur in
+          '#:'*)
+            cur=${cur#'#:'}
+            cur=${cur#"${cur%%[! ]*}"}   # 去前导空格
+            body="$cur"$'\n'"$body"
+            ;;
+          *) break ;;
+        esac
+        k=$(( k - 1 ))
+      done
+      body=${body%$'\n'}
+      [[ -n $body ]] && _sha_doc_split "$fn" "$body"
+    done
+  done
+  return 0
+}
+
+
+##################################################################################################
 ### 下面是sha命令的实现
 ##################################################################################################
 
@@ -144,36 +240,110 @@ _sha_register_all() {
   done < <(compgen -A function)
 }
 
-_sha_help() { # $1=路径 ("" 为根)
-  local path=$1 prefix key seg desc
+# 解析 -h 叠写: -h = 1 (只本层), -hh / -hhh … = 0 (整棵树, 层数不限)
+# 叠写计数是 POSIX 短选项折叠的自然延伸 (ssh -v/-vv/-vvv 同源), 不开新字母。
+# 用法: _sha_help_depth <token> <out_var>; 命中返回 0
+_sha_help_depth() {
+  local tok=$1 out=$2 n
+  case $tok in
+    --help) printf -v "$out" '%s' 1; return 0 ;;
+    -h) printf -v "$out" '%s' 1; return 0 ;;
+    -h*) ;;
+    *) return 1 ;;
+  esac
+  [[ ${tok//h/} == - ]] || return 1   # -h 之后只允许 h
+  n=$(( ${#tok} - 1 ))
+  (( n >= 2 )) && n=0                 # 两层以上一律展开全树
+  printf -v "$out" '%s' "$n"
+  return 0
+}
+
+# 打印命令列表。depth=1 只列本层; depth=0 展开整棵树 (子层缩进两格)
+# 用法: _sha_help_list <path> [depth]   ("" = 根, depth 缺省 1)
+# 分发层 help (_sha_help) 与 option 层完整 help (_sha_opt_print_help) 共用这一份。
+_sha_help_list() {
+  local path=$1 depth=${2:-1}
+  # 本层无子项就不打标题
+  local -A seen=()
+  _sha_help_segs "$path" seen
+  (( ${#seen[@]} )) || return 0
+  _sha_help_scan "$path" "$depth"
+  echo
+  echo "commands:"
+  _sha_help_rows "$path" "$depth" ""
+}
+
+# 收集 path 的直接子项名到关联数组 (<层名> = 1)
+_sha_help_segs() { # $1=path $2=关联数组名
+  local path=$1 out=$2 prefix key seg stripped
   if [[ -z "$path" ]]; then prefix=""; else prefix="$path "; fi
+  local -A acc=()
+  for key in "${!_SHA_FUNC[@]}" "${!_SHA_PARENT[@]}"; do
+    [[ "$key" == root ]] && continue
+    if [[ -z "$path" ]]; then
+      [[ "$key" == *' '* ]] && seg=${key%% *} || seg=$key
+    else
+      [[ "$key" == "$prefix"* ]] || continue
+      stripped=${key#$prefix}
+      [[ "$stripped" == *' '* ]] && seg=${stripped%% *} || seg=$stripped
+    fi
+    acc[$seg]=1
+  done
+  # 把结果写回调用者声明的关联数组（名字由 $2 传入）：printf -v "arr[key]"
+  # 是 bash 里唯一的“按名写入元素”写法，零 fork、不污染全局
+  local k v
+  for k in "${!acc[@]}"; do v="${acc[$k]}"; printf -v "${out}[$k]" '%s' "$v"; done
+}
+
+# 预先扫一遍注释: 本层只要本层函数, 全树则扫全部 (每份源文件只读一次)
+_sha_help_scan() { # $1=path $2=depth
+  local path=$1 depth=$2 prefix seg fn
+  if [[ -z "$path" ]]; then prefix=""; else prefix="$path "; fi
+  local -a fns=()
+  if (( depth == 1 )); then
+    local -A seen=()
+    _sha_help_segs "$path" seen
+    # 注意: ${!arr[@]+...} 这种守卫与取键语法不兼容 (sha_opt.bash 同款注释)
+    for seg in "${!seen[@]}"; do
+      fn=${_SHA_FUNC[$prefix$seg]:-}
+      [[ -n $fn ]] && fns+=("$fn")
+    done
+  else
+    for fn in ${_SHA_FUNC[@]+"${_SHA_FUNC[@]}"}; do fns+=("$fn"); done
+  fi
+  _sha_doc_scan ${fns[@]+"${fns[@]}"}
+  return 0
+}
+
+# 打印一层（按名字排序），depth 允许则紧跟着递归子层
+_sha_help_rows() { # $1=path $2=depth $3=缩进
+  local path=$1 depth=$2 indent=$3 prefix seg fn desc
+  if [[ -z "$path" ]]; then prefix=""; else prefix="$path "; fi
+  local -A seen=()
+  _sha_help_segs "$path" seen
+  local -a segs=()
+  for seg in "${!seen[@]}"; do segs+=("$seg"); done
+  (( ${#segs[@]} )) || return 0
+  mapfile -t segs < <(printf '%s\n' "${segs[@]}" | sort)
+  for seg in "${segs[@]}"; do
+    desc=""
+    # 函数注释优先, 没有才回落到 sha.desc
+    fn=${_SHA_FUNC[$prefix$seg]:-}
+    [[ -n $fn ]] && desc=${_SHA_DOC_DESC[$fn]:-}
+    if [[ -z $desc ]] && declare -p _SHA_DESC >/dev/null 2>&1; then desc=${_SHA_DESC[$prefix$seg]:-}; fi
+    printf '%s  %s%s\n' "$indent" "$seg" "${desc:+  $desc}"
+    if [[ -n "${_SHA_PARENT[$prefix$seg]+x}" ]] && { (( depth == 0 )) || (( depth > 1 )); }; then
+      _sha_help_rows "$prefix$seg" "$(( depth ? depth - 1 : 0 ))" "$indent  "
+    fi
+  done
+}
+
+_sha_help() { # $1=路径 ("" 为根) $2=层级 (1=只本层, 0=全树)
+  local path=$1 depth=${2:-1}
   echo
   echo "${BASH_SOURCE[-1]} help:"
   [[ -n "$path" ]] && echo "command: $path"
-  echo
-  echo "Available Commands:"
-  local -A seen=()
-  local k stripped
-  for k in "${!_SHA_FUNC[@]}" "${!_SHA_PARENT[@]}"; do
-    [[ "$k" == root ]] && continue
-    if [[ -z "$path" ]]; then
-      [[ "$k" == *' '* ]] && seg=${k%% *} || seg=$k
-    else
-      [[ "$k" == "$prefix"* ]] || continue
-      stripped=${k#$prefix}
-      [[ "$stripped" == *' '* ]] && seg=${stripped%% *} || seg=$stripped
-    fi
-    seen[$seg]=1
-  done
-  for seg in "${!seen[@]}"; do
-    desc=""
-    if declare -p _SHA_DESC >/dev/null 2>&1; then desc=${_SHA_DESC[$prefix$seg]:-}; fi
-    if [[ -n "${_SHA_PARENT[$prefix$seg]+x}" ]]; then
-      printf '  %s/%s\n' "$seg" "${desc:+  $desc}"
-    else
-      printf '  %s%s\n' "$seg" "${desc:+  $desc}"
-    fi
-  done | sort
+  _sha_help_list "$path" "$depth"
   echo
 }
 
@@ -186,15 +356,20 @@ _sha_help() { # $1=路径 ("" 为根)
 #   退出码: 0 成功, 1 未知命令/注册失败, 3 缺子命令
 sha() {
   _sha_register_all || return $?
-  local path="" cand
+  local path="" cand depth=1 _tok _d
   while (( $# > 0 )); do
-    case $1 in -h|--help)
+    # -h = 本层, -hh/-hhh… = 整棵树 (叠写计数, 见 _sha_help_depth)
+    # 多处叠写时取最详细的一档 (`-h -hh` 等同于 `-hh`)
+    if _sha_help_depth "$1" depth; then
+      for _tok in "$@"; do
+        _sha_help_depth "$_tok" _d && { [[ $_d == 1 ]] || depth=$_d; }
+      done
       if [[ -n $path ]] && declare -F _sha_opt_print_help >/dev/null 2>&1 \
         && _sha_opt_has_help "$path" 2>/dev/null; then
-        _sha_opt_print_help "$path"; return 0
+        _sha_opt_print_help "$path" "$depth"; return 0
       fi
-      _sha_help "$path"; return 0;;
-    esac
+      _sha_help "$path" "$depth"; return 0
+    fi
     if [[ -z "$path" ]]; then cand=$1; else cand="$path $1"; fi
     if [[ -n "${_SHA_PARENT[$cand]+x}" || -n "${_SHA_FUNC[$cand]+x}" ]]; then
       path=$cand; shift

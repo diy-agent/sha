@@ -16,4 +16,5 @@
 - `02-subcommand.bash`：`.`/`__` 分层、父命令自己也有实现、参数透传
 - `03-help-root-exitcode.bash`：`root()`、`-h/--help`、退出码 0/1/3
 - `04-style.bash`：`sha_style.bash` 独立演示（注意：不要和 `sha.bash` 混 source）
-- `05-opt-help.bash`：option + help 结合（`sha.option`/`sha.desc`/`sha.usage`/`sha.detail` + `sha_opt_parse`）
+- `05-opt-help.bash`：option + help 结合（`sha.def` 声明、`sha.parse` 解析——声明什么解析什么；usage 由 options/args 自动生成，`--desc` 可多行）
+- `06-doc-help.bash`：帮助写在函数注释里（紧贴定义行的 `#:` 块：首行 desc、`用法:` 行 usage、其余 detail）

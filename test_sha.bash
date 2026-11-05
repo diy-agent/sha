@@ -174,14 +174,125 @@ test_parent_without_subcommand_returns_3() {
   assert_equals "3" "$status"
 }
 
+# 命令名不带 / 后缀; 父命令的 help 里要列出下一层（分发层与 option 层一致）
 test_help_flag() {
   fixture() {
     b() { echo "b"; }
     b.b1() { echo "b/b1"; }
     sha "$@"
   }
-  assert_contains "b/" "$(sha_run fixture --help)"
-  assert_contains "b1" "$(sha_run fixture b --help)"
+  local out
+  out=$(sha_run fixture --help)
+  assert_contains "  b" "$out"
+  case $out in *"b/"*) return 1 ;; esac
+  out=$(sha_run fixture b --help)
+  assert_contains "b1" "$out"
+  case $out in *"b/"*) return 1 ;; esac
+}
+
+# 函数注释 → 帮助: 紧邻定义行上方的连续 #: 块, 首行 = 子命令列表里的简要帮助
+test_doc_comment_in_list() {
+  fixture() {
+    #: 构建全部产物
+    #: 用法: sha build [--target T]
+    build() { :; }
+    #: 只构建 web
+    build.web() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture --help)
+  assert_contains "构建全部产物" "$out"
+  # 父层 help 列出下一层, 且用子命令自己的注释
+  out=$(sha_run fixture build --help)
+  assert_contains "只构建 web" "$out"
+}
+
+# -h 叠写: -h 只本层, -hh / -hhh 打开整棵树（子树缩进）
+test_doc_hh_whole_tree() {
+  fixture() {
+    #: 一级 a
+    a() { :; }
+    #: 二级 b
+    a.b() { :; }
+    #: 三级 c
+    a.b.c() { :; }
+    #: 一级 f
+    f() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture -h)
+  assert_contains "  a  一级 a" "$out"
+  case $out in *"  b"*) return 1 ;; esac     # 一层不露子项
+  out=$(sha_run fixture -hh)
+  assert_contains "  a  一级 a" "$out"
+  assert_contains "    b  二级 b" "$out"
+  assert_contains "      c  三级 c" "$out"
+  # 多于两个 h 也是全树
+  out=$(sha_run fixture -hhh)
+  assert_contains "      c  三级 c" "$out"
+  # --help 只一层
+  out=$(sha_run fixture --help)
+  case $out in *"  b"*) return 1 ;; esac
+  return 0
+}
+
+# -h 后面不是全 h: 当普通参数（未知命令 rc=1），不当 help
+test_doc_hx_is_unknown() {
+  fixture() {
+    a() { :; }
+    sha "$@"
+  }
+  local status=0
+  sha_run fixture -hx >/dev/null 2>&1 || status=$?
+  assert_equals "1" "$status"
+  return 0
+}
+
+# 普通 # 注释是实现备注, 不算帮助 (只认 #:)
+test_doc_plain_comment_ignored() {
+  fixture() {
+    # 这是实现备注, 不该出现在 help 里
+    plain() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture --help)
+  assert_contains "plain" "$out"
+  case $out in *实现备注*) return 1 ;; esac
+  return 0
+}
+
+# 与函数定义之间隔了空行就不是紧邻, 不取
+test_doc_blank_line_breaks_block() {
+  fixture() {
+    #: 隔了空行不该生效
+
+    far() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture --help)
+  assert_contains "far" "$out"
+  case $out in *不该生效*) return 1 ;; esac
+  return 0
+}
+
+# extdebug 是全局 shopt: 原本开着不能被关掉, 原本关着不能残留
+test_doc_extdebug_restored() {
+  fixture() {
+    #: 有注释的命令
+    a() { :; }
+    sha "$@"
+  }
+  shopt -s extdebug
+  sha_run fixture --help >/dev/null
+  shopt -q extdebug || { shopt -u extdebug; return 1; }
+  shopt -u extdebug
+  sha_run fixture --help >/dev/null
+  shopt -q extdebug && return 1
+  return 0
 }
 
 

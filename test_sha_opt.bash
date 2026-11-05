@@ -363,38 +363,46 @@ test_S25_short_clash_global() {
   assert_contains "ok=ques" "$out"
 }
 
-# S26 sha.def 一次调用：desc + usage + opt
+# S26 sha.def 一次调用：desc + opt（usage 由 opt 自动生成，不再有 --usage）
 test_S26_def_full() {
   local out rc=0
   out=$(sha.def "svc" \
     --desc "服务管理" \
-    --usage "sha svc [--port P]" \
     --opt "--port:int=8080:端口" 2>&1 \
-    && printf '|type=%s|def=%s|desc=%s|usage=%s' \
+    && printf '|type=%s|def=%s|desc=%s' \
       "${_SHA_OPT_TYPE[svc|port]}" "${_SHA_OPT_DEFAULT[svc|port]}" \
-      "${_SHA_DESC[svc]}" "${_SHA_USAGE[svc]}") || rc=$?
+      "${_SHA_DESC[svc]}") || rc=$?
   assert_equals "0" "$rc"
   assert_contains "type=int" "$out"
   assert_contains "def=8080" "$out"
   assert_contains "desc=服务管理" "$out"
-  assert_contains "usage=sha svc" "$out"
+  # --usage 已移除：现在算 unknown option
+  rc=0
+  out=$(sha.def "svc" --usage "x" 2>&1) || rc=$?
+  assert_equals "1" "$rc"
+  assert_contains "unknown option" "$out"
 }
 
-# S27 sha.def：detail + 多个 opt（含短名）+ 等号形式
+# S27 sha.def：--desc 多行（首行 desc + 其余 detail）+ 多个 opt（含短名）+ 等号形式
 test_S27_def_detail_multi() {
   local out rc=0
   out=$(sha.def "svc web" \
-    --desc="web 服务" \
-    --detail="备注：端口必填。" \
+    --desc=$'web 服务\n备注：端口必填。' \
     --opt="-p,--port:string!:端口" \
     --opt="--release:bool:优化构建" 2>&1 \
-    && printf '|detail=%s|req=%s|short=%s' \
-      "${_SHA_DETAIL[svc web]}" "${_SHA_OPT_REQUIRED[svc web|port]}" \
-      "${_SHA_OPT_SHORT[svc web|p]}") || rc=$?
+    && printf '|desc=%s|detail=%s|req=%s|short=%s' \
+      "${_SHA_DESC[svc web]}" "${_SHA_DETAIL[svc web]}" \
+      "${_SHA_OPT_REQUIRED[svc web|port]}" "${_SHA_OPT_SHORT[svc web|p]}") || rc=$?
   assert_equals "0" "$rc"
+  assert_contains "desc=web 服务" "$out"
   assert_contains "detail=备注" "$out"
   assert_contains "req=1" "$out"
   assert_contains "short=port" "$out"
+  # --detail 已移除：合并进 --desc 多行
+  rc=0
+  out=$(sha.def "svc" --detail "x" 2>&1) || rc=$?
+  assert_equals "1" "$rc"
+  assert_contains "unknown option" "$out"
 }
 
 # S28 sha.def 未知参数（走同一套 unknown option 报错）
@@ -419,10 +427,13 @@ test_S30_def_passthrough_errors() {
   out=$(sha.def "svc" --opt "--release:bool=1:x" 2>&1) || rc=$?
   assert_equals "1" "$rc"
   assert_contains "bool" "$out"
+  # --desc 多行现在是合法的：首行 desc，其余 detail
   rc=0
-  out=$(sha.def "svc" --desc "$(printf 'a\nb')" 2>&1) || rc=$?
-  assert_equals "1" "$rc"
-  assert_contains "单行" "$out"
+  out=$(sha.def "svc" --desc "$(printf 'a\nb')" 2>&1 \
+    && printf '|desc=%s|detail=%s' "${_SHA_DESC[svc]}" "${_SHA_DETAIL[svc]}") || rc=$?
+  assert_equals "0" "$rc"
+  assert_contains "desc=a" "$out"
+  assert_contains "detail=b" "$out"
 }
 
 # S31 sha.def 无参数：静默成功（占位）
@@ -446,9 +457,13 @@ test_S33_def_help() {
   local out rc=0
   out=$(sha.def --help 2>&1) || rc=$?
   assert_equals "0" "$rc"
-  assert_contains "command: sha def" "$out"
+  assert_contains "usage: " "$out"
+  assert_contains " sha def " "$out"
   assert_contains "--opt" "$out"
   assert_contains "--arg" "$out"
+  # --usage / --detail 已合并进 --desc
+  case $out in *"--usage"*) return 1 ;; esac
+  case $out in *"--detail"*) return 1 ;; esac
 }
 
 # S34 sha.def 不接受位置参数（-- 之后的也不行）
@@ -558,9 +573,7 @@ sha.option "demo" \
   "--jobs:int=4:并行数" \
   "--src:list:源码目录" \
   "--dry-run:bool:试运行"
-sha.desc "demo" "演示命令"
-sha.usage "demo" "sha demo [-t T] --mode M [--release] [--jobs N] [files...]"
-sha.detail "demo" "备注：mode 必填，其余选填。"
+sha.desc "demo" $'演示命令\n备注：mode 必填，其余选填。'
 sha.option "*" "--verbose:bool:详细输出"
 
 # T01 空格取值
@@ -840,7 +853,7 @@ test_T20_help_after_opts() {
   [[ $out != *RAN* ]]
 }
 
-# T21 demo -h 打 desc/usage/detail/全局段
+# T21 demo -h：usage 第一行（由 options/args 自动生成）+ desc/detail + 全局段
 test_T21_full_help() {
   fixture() {
     demo() { :; }
@@ -848,9 +861,9 @@ test_T21_full_help() {
   }
   local out
   out=$(sha_run fixture demo -h 2>&1)
-  assert_contains "command: demo" "$out"
+  # 块首行就是 usage（前面只有排版用的一行空白）
+  assert_equals "usage: test_sha_opt.bash demo [-t TARGET] --mode MODE [--token TOKEN] [--release] [--jobs JOBS] [--src SRC...] [--dry-run]" "$(awk 'NF{print; exit}' <<<"$out")"
   assert_contains "演示命令" "$out"
-  assert_contains "usage: sha demo" "$out"
   assert_contains "备注：mode 必填" "$out"
   assert_contains "global options:" "$out"
   assert_contains "--verbose" "$out"
@@ -1059,7 +1072,7 @@ test_T32_positional_validation() {
   assert_contains "missing argument" "$out"
 }
 
-# T33 help 渲染 arguments 段 + 无 --usage 时自动生成 usage；显式 usage 优先（见 T21）
+# T33 help 渲染 arguments 段 + usage 自动带上位置参数形态
 test_T33_args_help_and_auto_usage() {
   fixture() {
     sha.def "up" \
@@ -1076,7 +1089,7 @@ test_T33_args_help_and_auto_usage() {
   local out
   out=$(sha_run fixture up -h 2>&1)
   assert_contains "usage:" "$out"
-  assert_contains "[options]" "$out"
+  assert_contains "[--host HOST]" "$out"
   assert_contains "<FILE>" "$out"
   assert_contains "[TAG]" "$out"
   assert_contains "arguments:" "$out"
@@ -1086,6 +1099,202 @@ test_T33_args_help_and_auto_usage() {
   assert_contains "up2" "$out"
   assert_contains "<FILE>" "$out"
   [[ $out != *"[options]"* ]]
+}
+
+# S41 函数注释优先于 sha.desc：注释 desc / 用法 / detail 全胜出
+test_S41_doc_comment_beats_meta() {
+  fixture() {
+    sha.desc "svc" $'显式 desc 应被覆盖\n显式 detail 应被覆盖'
+    #: 注释 desc 胜出
+    #: 用法: sha svc <NAME>
+    #: 注释 detail
+    svc() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture svc --help 2>&1)
+  assert_contains "注释 desc 胜出" "$out"
+  assert_contains "usage: sha svc <NAME>" "$out"
+  assert_contains "注释 detail" "$out"
+  case $out in *"显式 desc 应被覆盖"*) return 1 ;; esac
+  case $out in *"sha svc OLD"*) return 1 ;; esac
+  return 0
+}
+
+# S42 只有函数注释、没有任何 option/desc 注册：--help 也出完整 help（不再是空子命令列表）
+test_S42_doc_only_help() {
+  fixture() {
+    #: 纯注释命令
+    #: 用法: sha nospec [X]
+    nospec() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture nospec --help 2>&1)
+  assert_contains "usage: " "$out"
+  assert_contains " nospec" "$out"
+  assert_contains "纯注释命令" "$out"
+  assert_contains "usage: sha nospec [X]" "$out"
+  # 无注册时也不能把注释当成「没有 help」而回落到子命令列表
+  case $out in *"Available Commands"*) return 1 ;; esac
+  return 0
+}
+
+# S43 带注释的父命令：-h 走完整 help，且一并列出下一层（不透掉子命令）
+test_S43_doc_help_lists_children() {
+  fixture() {
+    #: 父命令
+    #: 用法: sha p [--x N]
+    p() { :; }
+    #: 子命令 s
+    p.s() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture p -h 2>&1)
+  assert_contains "usage: sha p [--x N]" "$out"
+  assert_contains "  s  子命令 s" "$out"
+  # 叶子命令不喷空列表
+  out=$(sha_run fixture p s -h 2>&1)
+  assert_contains "子命令 s" "$out"
+  case $out in *commands:*) return 1 ;; esac
+  return 0
+}
+
+# S44 option 层也认 -h 叠写：-hh 展开全树；-- 之后的 -hh 是位置参数
+test_S44_pre_scan_hh_tree() {
+  fixture() {
+    #: 父 p
+    #: 用法: sha p
+    p() { :; }
+    #: 子 p.q
+    p.q() { :; }
+    #: 孙 p.q.r
+    p.q.r() { :; }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture p -h 2>&1)
+  assert_contains "  q  子 p.q" "$out"
+  case $out in *"  r"*) return 1 ;; esac
+  out=$(sha_run fixture p -hh 2>&1)
+  assert_contains "  q  子 p.q" "$out"
+  assert_contains "    r  孙 p.q.r" "$out"
+  # -h 与 -hh 共存取更详细的那一档
+  out=$(sha_run fixture p -h -hh 2>&1)
+  assert_contains "    r  孙 p.q.r" "$out"
+  # -- 之后不当选项
+  out=$(sha_run fixture p -- -hh 2>&1)
+  case $out in *commands:*) return 1 ;; esac
+  return 0
+}
+
+# S45 sha.parse：声明什么解析什么——选项写同名 local，位置参数写 --arg 声明的名字
+test_S45_sha_parse_by_name() {
+  fixture() {
+    sha.def "pb" \
+      --desc "解析演示" \
+      --opt "-t,--target:string=macos:目标" \
+      --opt "--mode:string![fast|safe]:模式" \
+      --arg "FILE!:文件" \
+      --arg "TAG:标签" || return $?
+    pb() {
+      local target mode
+      local FILE="" TAG=""
+      sha.parse "$@" || return $?
+      printf 'target=%s mode=%s FILE=%s TAG=%s' "$target" "$mode" "$FILE" "$TAG"
+    }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture pb --mode fast -t linux ./a ./b 2>&1)
+  assert_equals "target=linux mode=fast FILE=./a TAG=./b" "$out"
+  # 必填 --mode 缺失 -> 报错
+  out=$(sha_run fixture pb ./a 2>&1) || true
+  assert_contains "mode" "$out"
+  # 只给必填 + 第一个位置参数：默认值生效、TAG 留空
+  out=$(sha_run fixture pb --mode safe ./a 2>&1)
+  assert_equals "target=macos mode=safe FILE=./a TAG=" "$out"
+  # 多传位置参数 -> 报错
+  out=$(sha_run fixture pb --mode fast a b c 2>&1) || true
+  assert_contains "unexpected argument" "$out"
+  return 0
+}
+
+# S46 没声明 --arg 的命令收到位置参数：当参数用错，报错并给 usage（不再有默认 args 兜底）
+test_S46_no_arg_declared_rejects_positional() {
+  fixture() {
+    sha.def "np" --opt "--target:string=macos:目标" || return $?
+    np() { local target; sha.parse "$@" || return $?; echo "target=$target"; }
+    sha "$@"
+  }
+  local out status=0
+  out=$(sha_run fixture np xyz 2>&1) || status=$?
+  assert_equals "1" "$status"
+  assert_contains "不接受位置参数" "$out"
+  assert_contains "usage:" "$out"
+  # 纯选项仍然通
+  out=$(sha_run fixture np --target linux 2>&1)
+  assert_equals "target=linux" "$out"
+  return 0
+}
+
+# S46b --arg 声明了名字却没 local 同名变量：报错并提示补 local（防"解析不出来还以为成功"）
+test_S46b_missing_local_var() {
+  fixture() {
+    sha.def "mv" --arg "FILE!:文件" || return $?
+    mv() { sha.parse "$@" || return $?; echo "no-local"; }
+    sha "$@"
+  }
+  local out status=0
+  out=$(sha_run fixture mv ./a 2>&1) || status=$?
+  assert_equals "1" "$status"
+  assert_contains "必须先声明 local FILE" "$out"
+  assert_contains "usage:" "$out"
+  return 0
+}
+
+# S46c sha.parse -h 只说自己的用法
+test_S46c_sha_parse_own_help() {
+  local out
+  out=$(sha.parse -h 2>&1)
+  assert_contains "usage: sha.parse" "$out"
+  assert_contains "FILES..." "$out"
+}
+
+# S47 位置参数按 --arg 声明的名字写回：标量 / 变长数组（声明成标量也会被提升为数组）
+test_S47_args_writeback_by_name() {
+  fixture() {
+    sha.def "rp" \
+      --opt "--mode:string=fast:模式" \
+      --arg "FILE!:文件" \
+      --arg "REST...:其余" || return $?
+    rp() {
+      local mode
+      local FILE="" REST=""
+      sha.parse "$@" || return $?
+      printf 'mode=%s FILE=%s REST=%s' "$mode" "$FILE" "${REST[*]}"
+    }
+    sha "$@"
+  }
+  local out
+  out=$(sha_run fixture rp a b c 2>&1)
+  assert_equals "mode=fast FILE=a REST=b c" "$out"
+  out=$(sha_run fixture rp a 2>&1)
+  assert_equals "mode=fast FILE=a REST=" "$out"
+  # 未声明同名变量时不向全局写穿
+  assert_equals "" "$(declare -p FILE 2>/dev/null)"
+  # 单个标量 + 无变长：--arg 名字直接当变量用
+  fixture2() {
+    sha.def "rp2" --arg "ENV!:环境" --arg "TAG:标签" || return $?
+    rp2() { local ENV="" TAG=""; sha.parse "$@" || return $?; printf 'ENV=%s TAG=%s' "$ENV" "$TAG"; }
+    sha "$@"
+  }
+  out=$(sha_run fixture2 rp2 prod v1 2>&1)
+  assert_equals "ENV=prod TAG=v1" "$out"
+  out=$(sha_run fixture2 rp2 prod 2>&1)
+  assert_equals "ENV=prod TAG=" "$out"
+  return 0
 }
 
 run_tests
