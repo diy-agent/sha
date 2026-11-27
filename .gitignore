@@ -13,3 +13,5 @@ vendor
 .idea
 
 temp*
+# per-machine project config (absolute paths)
+diy.yaml
